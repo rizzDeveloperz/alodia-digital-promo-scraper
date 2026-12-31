@@ -1,0 +1,25 @@
+{
+  "name": "alodia-digital-promo-scraper",
+  "version": "1.0.0",
+  "description": "CLI dan module ESM untuk mengambil tautan promo Alodia Digital tanpa gambar",
+  "type": "module",
+  "author": "FadiraHost",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rizzDeveloperz/alodia-digital-promo-scraper.git"
+  },
+  "main": "alodia.js",
+  "exports": "./alodia.js",
+  "files": [
+    "alodia.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node alodia.js"
+  }
+}
