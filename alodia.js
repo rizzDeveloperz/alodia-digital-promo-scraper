@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 
 /**
- * Alodia Digital promo-link scraper.
- * Returns only canonical promo URLs; never downloads or returns images.
+ * Alodia Digital promo scraper.
+ * Returns promo details and claim links; never downloads images.
  *
  * CLI: node alodia.js [--url <URL>] [--text]
  * ESM: import { scrapeAlodiaPromos } from './alodia.js'
@@ -15,116 +15,201 @@ export const SITE_BASE = "https://alodiadigital.com";
 export const PROMO_URL = `${SITE_BASE}/promo/`;
 const REQUEST_TIMEOUT_MS = 15000;
 const MAX_HTML_BYTES = 5 * 1024 * 1024;
+const DETAIL_DELAY_MS = 250;
+const DESCRIPTION_LIMIT = 500;
+
+function decodeEntities(value) {
+  const named = { amp: "&", apos: "'", gt: ">", lt: "<", nbsp: " ", quot: '"' };
+  return String(value).replace(/&(#x[\da-f]+|#\d+|amp|apos|gt|lt|nbsp|quot);/gi, (entity, code) => {
+    const lower = code.toLowerCase();
+    if (lower.startsWith("#x") || lower.startsWith("#")) {
+      const hex = lower.startsWith("#x");
+      const point = Number.parseInt(lower.slice(hex ? 2 : 1), hex ? 16 : 10);
+      try {
+        return Number.isFinite(point) ? String.fromCodePoint(point) : entity;
+      } catch {
+        return entity;
+      }
+    }
+    return named[lower] ?? entity;
+  });
+}
+
+function cleanText(value) {
+  return decodeEntities(String(value ?? "")
+    .replace(/<script\b[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]*>/g, " "))
+    .replace(/\s+/g, " ")
+    .trim();
+}
 
 function findElementEnd(html, start, tagName) {
   const pattern = new RegExp(`<\\/?${tagName}\\b[^>]*>`, "gi");
   pattern.lastIndex = start;
   let depth = 1;
   let match;
-
   while ((match = pattern.exec(html)) !== null) {
     depth += match[0].startsWith("</") ? -1 : 1;
     if (depth === 0) return pattern.lastIndex;
   }
-
   return -1;
 }
 
-function normalizePromoUrl(input, base = SITE_BASE) {
+function getMainHtml(html) {
+  const match = /<main\b[^>]*>/i.exec(html);
+  if (!match) return "";
+  const end = findElementEnd(html, match.index + match[0].length, "main");
+  return end < 0 ? "" : html.slice(match.index + match[0].length, end);
+}
+
+function getArticles(html, className) {
+  const articles = [];
+  const pattern = className
+    ? new RegExp(`<article\\b(?=[^>]*\\bclass\\s*=\\s*(["'])[^"']*\\b${className}\\b[^"']*\\1)[^>]*>`, "gi")
+    : /<article\b[^>]*>/gi;
+  let match;
+  while ((match = pattern.exec(html)) !== null) {
+    const start = pattern.lastIndex;
+    const end = findElementEnd(html, start, "article");
+    if (end < 0) break;
+    articles.push(html.slice(start, end));
+    pattern.lastIndex = end;
+  }
+  return articles;
+}
+
+function getAnchors(html) {
+  return [...html.matchAll(/<a\b([^>]*?)href\s*=\s*(["'])(.*?)\2([^>]*)>([\s\S]*?)<\/a>/gi)].map((match) => ({
+    attributes: `${match[1]} ${match[4]}`,
+    href: match[3],
+    text: cleanText(match[5])
+  }));
+}
+
+function getMetaContent(html, name) {
+  for (const match of html.matchAll(/<meta\b[^>]*>/gi)) {
+    const tag = match[0];
+    const nameMatch = /\bname\s*=\s*(["'])(.*?)\1/i.exec(tag);
+    if (nameMatch?.[2].toLowerCase() !== name) continue;
+    const content = /\bcontent\s*=\s*(["'])(.*?)\1/is.exec(tag);
+    if (content) return cleanText(content[2]);
+  }
+  return "";
+}
+
+function normalizeHttpUrl(input, base = SITE_BASE) {
   let url;
   try {
-    url = new URL(String(input).trim(), base);
+    url = new URL(decodeEntities(String(input).trim()), base);
   } catch {
     return null;
   }
-
-  if (url.protocol !== "https:" || !["alodiadigital.com", "www.alodiadigital.com"].includes(url.hostname.toLowerCase())) {
-    return null;
-  }
-
-  // Product/promo detail links have the form /promo/<slug>; exclude the listing itself.
-  if (!/^\/promo\/[a-z0-9]+(?:-[a-z0-9]+)*\/?$/i.test(url.pathname)) {
-    return null;
-  }
-
-  url.protocol = "https:";
-  url.hostname = "alodiadigital.com";
-  url.port = "";
-  url.pathname = url.pathname.replace(/\/$/, "");
-  url.search = "";
+  if (url.protocol !== "https:" && url.protocol !== "http:") return null;
   url.hash = "";
   url.username = "";
   url.password = "";
   return url.href;
 }
 
-/**
- * Extracts canonical promo-detail URLs from a listing HTML document.
- * Only anchors inside promo-card articles in <main> are considered. Image URLs,
- * navigation, footer links, and external links are excluded.
- *
- * @param {string} html
- * @returns {string[]}
- */
-export function extractPromoLinks(html) {
-  if (typeof html !== "string") {
-    throw new TypeError("HTML harus berupa string.");
-  }
-
-  const links = new Set();
-  const mainPattern = /<main\b[^>]*>/gi;
-  let main;
-
-  while ((main = mainPattern.exec(html)) !== null) {
-    const mainEnd = findElementEnd(html, mainPattern.lastIndex, "main");
-    if (mainEnd < 0) break;
-
-    const mainHtml = html.slice(mainPattern.lastIndex, mainEnd);
-    const articlePattern = /<article\b(?=[^>]*\bclass\s*=\s*(["'])[^"']*\bpromo-card\b[^"']*\1)[^>]*>/gi;
-    let article;
-
-    while ((article = articlePattern.exec(mainHtml)) !== null) {
-      const articleStart = articlePattern.lastIndex;
-      const articleEnd = findElementEnd(mainHtml, articleStart, "article");
-      if (articleEnd < 0) break;
-
-      const articleHtml = mainHtml.slice(articleStart, articleEnd);
-      const anchorPattern = /<a\b[^>]*?href\s*=\s*(["'])(.*?)\1[^>]*>/gis;
-      let anchor;
-
-      while ((anchor = anchorPattern.exec(articleHtml)) !== null) {
-        const link = normalizePromoUrl(anchor[2]);
-        if (link) links.add(link);
-      }
-
-      articlePattern.lastIndex = articleEnd;
-    }
-
-    mainPattern.lastIndex = mainEnd;
-  }
-
-  return [...links];
+function normalizePromoUrl(input) {
+  const url = normalizeHttpUrl(input);
+  if (!url) return null;
+  const parsed = new URL(url);
+  if (!["alodiadigital.com", "www.alodiadigital.com"].includes(parsed.hostname.toLowerCase())) return null;
+  if (!/^\/promo\/[a-z0-9]+(?:-[a-z0-9]+)*\/?$/i.test(parsed.pathname)) return null;
+  parsed.protocol = "https:";
+  parsed.hostname = "alodiadigital.com";
+  parsed.port = "";
+  parsed.pathname = parsed.pathname.replace(/\/$/, "");
+  parsed.search = "";
+  return parsed.href;
 }
 
-async function fetchListing(url, fetchImpl) {
+function truncateDescription(value) {
+  const text = cleanText(value);
+  if (text.length <= DESCRIPTION_LIMIT) return text;
+  const slice = text.slice(0, DESCRIPTION_LIMIT + 1);
+  const word = slice.match(/^([\s\S]*)\s+\S*$/);
+  return `${(word?.[1] || slice.slice(0, DESCRIPTION_LIMIT)).trim()}…`;
+}
+
+/** Extracts listing cards. Detail fields are enriched by scrapeAlodiaPromos. */
+export function extractPromoCards(html) {
+  if (typeof html !== "string") throw new TypeError("HTML harus berupa string.");
+  const cards = new Map();
+
+  for (const article of getArticles(getMainHtml(html), "promo-card")) {
+    const anchors = getAnchors(article);
+    const promoAnchor = anchors.find((anchor) => normalizePromoUrl(anchor.href));
+    const url = promoAnchor ? normalizePromoUrl(promoAnchor.href) : null;
+    if (!url || cards.has(url)) continue;
+
+    const titleAnchor = anchors.find((anchor) => normalizePromoUrl(anchor.href) === url && anchor.text && !/^lihat\b/i.test(anchor.text));
+    const title = titleAnchor?.text || cleanText(article.match(/<h3\b[^>]*>([\s\S]*?)<\/h3>/i)?.[1]);
+    const description = cleanText(article.match(/<p\b[^>]*>([\s\S]*?)<\/p>/i)?.[1]);
+    const period = cleanText(article.match(/<div\b[^>]*class\s*=\s*(["'])[^"']*\barticle-card__meta\b[^"']*\1[^>]*>([\s\S]*?)<\/div>/i)?.[2]);
+
+    cards.set(url, {
+      url,
+      judul: title,
+      periode: period,
+      kodeKupon: [],
+      deskripsi: truncateDescription(description),
+      tombol: null
+    });
+  }
+
+  return [...cards.values()];
+}
+
+/** Backwards-compatible helper: returns only the promo URLs. */
+export function extractPromoLinks(html) {
+  return extractPromoCards(html).map((promo) => promo.url);
+}
+
+/** Extracts official coupon codes and claim button from a detail page. */
+export function extractPromoDetails(html, current = {}) {
+  const main = getMainHtml(html);
+  const coupons = [...main.matchAll(/\bdata-copy\s*=\s*(["'])([A-Z0-9_-]+)\1/gi)]
+    .map((match) => match[2].trim())
+    .filter(Boolean);
+  if (coupons.length === 0) {
+    for (const match of main.matchAll(/<code\b[^>]*>([\s\S]*?)<\/code>/gi)) {
+      const code = cleanText(match[1]);
+      if (/^[A-Z0-9_-]+$/.test(code)) coupons.push(code);
+    }
+  }
+
+  const action = getAnchors(main).find((anchor) => /\b(klaim|beli|order|checkout)\b/i.test(anchor.text));
+  const buttonUrl = action ? normalizeHttpUrl(action.href) : null;
+  const lead = cleanText(main.match(/<p\b[^>]*class\s*=\s*(["'])[^"']*\blead\b[^"']*\1[^>]*>([\s\S]*?)<\/p>/i)?.[2]);
+  const periodText = cleanText(main.match(/<p\b[^>]*>([\s\S]*?Periode\s*:[\s\S]*?)<\/p>/i)?.[1]).replace(/^.*?Periode\s*:\s*/i, "");
+  const description = getMetaContent(html, "description") || lead || current.deskripsi;
+
+  return {
+    url: current.url,
+    judul: current.judul || cleanText(main.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i)?.[1]),
+    periode: periodText || current.periode,
+    kodeKupon: [...new Set([...(current.kodeKupon || []), ...coupons])],
+    deskripsi: truncateDescription(description),
+    tombol: action && buttonUrl ? { teks: action.text, link: buttonUrl } : null
+  };
+}
+
+async function fetchHtml(url, fetchImpl) {
   const response = await fetchImpl(url, {
     headers: {
       accept: "text/html,application/xhtml+xml",
       "accept-language": "id-ID,id;q=0.9,en;q=0.8",
-      "user-agent": "Mozilla/5.0 (compatible; AlodiaPromoLinkScraper/1.0)"
+      "user-agent": "Mozilla/5.0 (compatible; AlodiaPromoScraper/2.0)"
     },
     redirect: "follow",
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
   });
-
-  if (!response.ok) {
-    throw new Error(`Alodia Digital HTTP ${response.status}. Coba lagi nanti.`);
-  }
-
+  if (!response.ok) throw new Error(`Alodia Digital HTTP ${response.status} untuk ${url}. Coba lagi nanti.`);
   const contentType = response.headers.get("content-type") || "";
-  if (!/^text\/html\b/i.test(contentType)) {
-    throw new Error(`Respons bukan HTML (Content-Type: ${contentType || "tidak diketahui"}).`);
-  }
+  if (!/^text\/html\b/i.test(contentType)) throw new Error(`Respons bukan HTML untuk ${url}.`);
 
   const reader = response.body?.getReader();
   if (!reader) {
@@ -132,7 +217,6 @@ async function fetchListing(url, fetchImpl) {
     if (Buffer.byteLength(html) > MAX_HTML_BYTES) throw new Error("Ukuran HTML melebihi batas 5 MiB.");
     return html;
   }
-
   const chunks = [];
   let size = 0;
   while (true) {
@@ -145,7 +229,6 @@ async function fetchListing(url, fetchImpl) {
     }
     chunks.push(value);
   }
-
   return Buffer.concat(chunks).toString("utf8");
 }
 
@@ -156,84 +239,81 @@ function normalizeListingInput(input) {
   } catch {
     throw new Error(`URL tidak valid: ${input}`);
   }
-
   if (url.protocol !== "https:" || !["alodiadigital.com", "www.alodiadigital.com"].includes(url.hostname.toLowerCase())) {
     throw new Error("URL harus menggunakan HTTPS dan host alodiadigital.com.");
   }
-  if (url.pathname.replace(/\/$/, "") !== "/promo") {
-    throw new Error("Hanya halaman daftar https://alodiadigital.com/promo/ yang didukung.");
-  }
-
+  if (url.pathname.replace(/\/$/, "") !== "/promo") throw new Error("Hanya halaman daftar /promo/ yang didukung.");
   return PROMO_URL;
 }
 
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 /**
- * Fetches the Alodia Digital promo page and returns promo-detail URLs only.
- *
- * @param {string} [url=PROMO_URL]
- * @param {{fetchImpl?: typeof fetch}} [options]
- * @returns {Promise<string[]>}
+ * Returns promo objects with url, judul, periode, kodeKupon, deskripsi, dan tombol.
+ * Detail pages are fetched sequentially with a short delay. No images are requested.
  */
-export async function scrapeAlodiaPromos(url = PROMO_URL, { fetchImpl = fetch } = {}) {
-  const listingUrl = normalizeListingInput(url);
-  const html = await fetchListing(listingUrl, fetchImpl);
-  return extractPromoLinks(html);
+export async function scrapeAlodiaPromos(url = PROMO_URL, { fetchImpl = fetch, detailDelayMs = DETAIL_DELAY_MS } = {}) {
+  if (!Number.isFinite(detailDelayMs) || detailDelayMs < 0) throw new Error("detailDelayMs tidak boleh negatif.");
+  const listingHtml = await fetchHtml(normalizeListingInput(url), fetchImpl);
+  const cards = extractPromoCards(listingHtml);
+  const promos = [];
+
+  for (let index = 0; index < cards.length; index += 1) {
+    if (index > 0) await wait(detailDelayMs);
+    const detailHtml = await fetchHtml(cards[index].url, fetchImpl);
+    promos.push(extractPromoDetails(detailHtml, cards[index]));
+  }
+  return promos;
 }
 
 function parseArgs(argv) {
   const options = { url: PROMO_URL, text: false, help: false };
-
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
-    if (arg === "--help" || arg === "-h") {
-      options.help = true;
-    } else if (arg === "--text") {
-      options.text = true;
-    } else if (arg === "--url") {
+    if (arg === "--help" || arg === "-h") options.help = true;
+    else if (arg === "--text") options.text = true;
+    else if (arg === "--url") {
       const value = argv[index + 1];
       if (!value || value.startsWith("--")) throw new Error("Nilai --url wajib diisi.");
       options.url = value;
       index += 1;
-    } else {
-      throw new Error(`Opsi tidak dikenal: ${arg}`);
-    }
+    } else throw new Error(`Opsi tidak dikenal: ${arg}`);
   }
-
   return options;
+}
+
+function formatText(promos) {
+  return promos.map((promo) => [
+    `Produk : ${promo.judul || "-"}`,
+    `URL    : ${promo.url}`,
+    `Periode: ${promo.periode || "-"}`,
+    `Kode Kupon: ${promo.kodeKupon.length ? promo.kodeKupon.join(", ") : "-"}`,
+    `Deskripsi: ${promo.deskripsi || "-"}`,
+    `Tombol : ${promo.tombol ? `${promo.tombol.teks} (${promo.tombol.link})` : "Tidak tersedia"}`
+  ].join("\n")).join("\n\n");
 }
 
 function printHelp() {
   console.log(`
-Alodia Digital Promo Scraper — hanya menampilkan tautan promo; tidak mengambil gambar.
+Alodia Digital Promo Scraper — detail promo dan link klaim; tidak mengambil gambar.
 
 Usage:
   node alodia.js [--url https://alodiadigital.com/promo/] [--text]
 
-Options:
-  --url <URL>  Halaman daftar promo; default ${PROMO_URL}.
-  --text       Cetak satu URL per baris (default: JSON array).
-  --help       Tampilkan bantuan ini.
-
-ESM:
-  import { scrapeAlodiaPromos } from './alodia.js';
-  const links = await scrapeAlodiaPromos();
+Output objek: url, judul, periode, kodeKupon (array), deskripsi, tombol ({teks, link} atau null).
+--text menampilkan format yang mudah dibaca; default adalah JSON.
+Detail dibaca berurutan dengan jeda 250 ms.
 `);
 }
 
 async function main() {
   const options = parseArgs(process.argv.slice(2));
-  if (options.help) {
-    printHelp();
-    return;
-  }
-
-  const links = await scrapeAlodiaPromos(options.url);
-  console.log(options.text ? links.join("\n") : JSON.stringify(links, null, 2));
+  if (options.help) return printHelp();
+  const promos = await scrapeAlodiaPromos(options.url);
+  console.log(options.text ? formatText(promos) : JSON.stringify(promos, null, 2));
 }
 
-const invokedDirectly =
-  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-
+const invokedDirectly = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (invokedDirectly) {
   main().catch((error) => {
     console.error(JSON.stringify({ error: error?.message || String(error) }, null, 2));

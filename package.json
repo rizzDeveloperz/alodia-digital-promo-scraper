@@ -1,7 +1,7 @@
 {
   "name": "alodia-digital-promo-scraper",
-  "version": "1.0.0",
-  "description": "CLI dan module ESM untuk mengambil tautan promo Alodia Digital tanpa gambar",
+  "version": "2.0.0",
+  "description": "CLI dan module ESM untuk mengambil detail serta link klaim promo Alodia Digital tanpa gambar",
   "type": "module",
   "author": "FadiraHost",
   "license": "MIT",
